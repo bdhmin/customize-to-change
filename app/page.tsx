@@ -21,6 +21,15 @@ function stripCodeFences(code: string): string {
   return stripped;
 }
 
+// Code version for history tracking
+interface CodeVersion {
+  id: string;
+  code: string;
+  timestamp: number;
+  description: string;
+  spec?: CustomizationSpec | null;
+}
+
 export default function Home() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [generatedCode, setGeneratedCode] = useState<string>('');
@@ -30,6 +39,10 @@ export default function Home() {
   const [isDragging, setIsDragging] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
 
+  // Code history for recovery and undo
+  const [codeHistory, setCodeHistory] = useState<CodeVersion[]>([]);
+  const [historyIndex, setHistoryIndex] = useState(-1);
+
   // Customization state
   const [primarySpec, setPrimarySpec] = useState<CustomizationSpec | null>(
     null
@@ -37,6 +50,71 @@ export default function Home() {
   const [alternatives, setAlternatives] = useState<CustomizationSpec[]>([]);
   const [isLoadingAlternatives, setIsLoadingAlternatives] = useState(false);
   const [isFirstGeneration, setIsFirstGeneration] = useState(true);
+
+  // Helper: Add code to history
+  const addToHistory = useCallback(
+    (code: string, description: string, spec?: CustomizationSpec | null) => {
+      const version: CodeVersion = {
+        id: crypto.randomUUID(),
+        code,
+        timestamp: Date.now(),
+        description,
+        spec,
+      };
+      setCodeHistory((prev) => {
+        // If we're not at the end of history, truncate forward history
+        const newHistory = prev.slice(0, historyIndex + 1);
+        return [...newHistory, version];
+      });
+      setHistoryIndex((prev) => prev + 1);
+    },
+    [historyIndex]
+  );
+
+  // Helper: Restore from history index
+  const restoreFromHistory = useCallback(
+    (index: number) => {
+      if (index < 0 || index >= codeHistory.length) return;
+      const version = codeHistory[index];
+      setGeneratedCode(version.code);
+      setStreamingCode(version.code);
+      setHistoryIndex(index);
+      if (version.spec !== undefined) {
+        setPrimarySpec(version.spec);
+      }
+    },
+    [codeHistory]
+  );
+
+  // Undo to previous version
+  const handleUndo = useCallback(() => {
+    if (historyIndex > 0) {
+      restoreFromHistory(historyIndex - 1);
+      const message: Message = {
+        id: crypto.randomUUID(),
+        role: 'assistant',
+        content: `Reverted to previous version: ${
+          codeHistory[historyIndex - 1]?.description || 'Unknown'
+        }`,
+      };
+      setMessages((prev) => [...prev, message]);
+    }
+  }, [historyIndex, restoreFromHistory, codeHistory]);
+
+  // Redo to next version
+  const handleRedo = useCallback(() => {
+    if (historyIndex < codeHistory.length - 1) {
+      restoreFromHistory(historyIndex + 1);
+      const message: Message = {
+        id: crypto.randomUUID(),
+        role: 'assistant',
+        content: `Restored version: ${
+          codeHistory[historyIndex + 1]?.description || 'Unknown'
+        }`,
+      };
+      setMessages((prev) => [...prev, message]);
+    }
+  }, [historyIndex, codeHistory, restoreFromHistory]);
 
   useEffect(() => {
     const handleMouseMove = (e: MouseEvent) => {
@@ -145,6 +223,13 @@ export default function Home() {
           setStreamingCode(newCode);
           setPrimarySpec(data.spec);
 
+          // Save to history
+          addToHistory(
+            newCode,
+            `${data.spec.name}: ${prompt.slice(0, 50)}...`,
+            data.spec
+          );
+
           // Add assistant message explaining the customization
           const assistantMessage: Message = {
             id: crypto.randomUUID(),
@@ -192,6 +277,9 @@ export default function Home() {
           const finalCode = stripCodeFences(fullCode);
           setGeneratedCode(finalCode);
 
+          // Save to history
+          addToHistory(finalCode, `Initial: ${prompt.slice(0, 50)}...`, null);
+
           // Mark that we now have a generated component
           setIsFirstGeneration(false);
 
@@ -206,53 +294,198 @@ export default function Home() {
         }
       } catch (error) {
         console.error('Generation error:', error);
+
+        // Restore from last good version if available
+        if (codeHistory.length > 0 && historyIndex >= 0) {
+          const lastGood = codeHistory[historyIndex];
+          setGeneratedCode(lastGood.code);
+          setStreamingCode(lastGood.code);
+        }
+
         const errorMessage: Message = {
           id: crypto.randomUUID(),
           role: 'assistant',
           content:
-            'Sorry, there was an error generating the component. Please try again.',
+            'Sorry, there was an error generating the component. Previous version has been restored.',
         };
         setMessages((prev) => [...prev, errorMessage]);
       } finally {
         setIsGenerating(false);
       }
     },
-    [messages, isFirstGeneration, generatedCode, fetchAlternatives]
+    [
+      messages,
+      isFirstGeneration,
+      generatedCode,
+      fetchAlternatives,
+      addToHistory,
+      codeHistory,
+      historyIndex,
+    ]
   );
 
   // Handle applying an alternative spec
   const handleApplyAlternative = useCallback(
     async (spec: CustomizationSpec) => {
-      // For now, we'll add a message indicating the alternative was selected
-      // In a full implementation, this would regenerate the code using the alternative spec
-      const message: Message = {
-        id: crypto.randomUUID(),
-        role: 'assistant',
-        content: `Alternative approach selected: **${spec.name}**\n\n${spec.description}\n\nThis would enable: ${spec.transform.from} → ${spec.transform.to}`,
-      };
-      setMessages((prev) => [...prev, message]);
+      // Don't apply if already generating
+      if (isGenerating) return;
 
       // Move this alternative to be the primary spec
       setPrimarySpec(spec);
       setAlternatives((prev) => prev.filter((s) => s.id !== spec.id));
+
+      // Add a message about the alternative being applied
+      const message: Message = {
+        id: crypto.randomUUID(),
+        role: 'assistant',
+        content: `Applying alternative approach: **${spec.name}**\n\n${spec.description}`,
+      };
+      setMessages((prev) => [...prev, message]);
+
+      setIsGenerating(true);
+
+      try {
+        // Use the customize endpoint with a request to apply this alternative spec
+        const response = await fetch('/api/generate/customize', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            prompt: `Apply the following customization approach: ${spec.name} - ${spec.description}. Transform: ${spec.transform.from} → ${spec.transform.to}`,
+            currentCode: generatedCode,
+            history: messages.map((m) => ({
+              role: m.role,
+              content: m.content,
+            })),
+          }),
+        });
+
+        if (!response.ok) {
+          throw new Error('Failed to apply alternative');
+        }
+
+        const data: GenerationPhase1Response = await response.json();
+        const newCode = stripCodeFences(data.code);
+
+        // Update codes
+        setGeneratedCode(newCode);
+        setStreamingCode(newCode);
+
+        // Update the spec with the one from the response (it might have more details)
+        setPrimarySpec(data.spec);
+
+        // Save to history
+        addToHistory(newCode, `Alternative: ${data.spec.name}`, data.spec);
+
+        const successMessage: Message = {
+          id: crypto.randomUUID(),
+          role: 'assistant',
+          content: `Applied: **${data.spec.name}**\n\nTransformation: ${data.spec.transform.from} → ${data.spec.transform.to}`,
+        };
+        setMessages((prev) => [...prev, successMessage]);
+      } catch (error) {
+        console.error('Failed to apply alternative:', error);
+
+        // Restore from last good version
+        if (codeHistory.length > 0 && historyIndex >= 0) {
+          const lastGood = codeHistory[historyIndex];
+          setGeneratedCode(lastGood.code);
+          setStreamingCode(lastGood.code);
+        }
+
+        const errorMessage: Message = {
+          id: crypto.randomUUID(),
+          role: 'assistant',
+          content:
+            'Failed to apply the alternative approach. Previous version has been restored.',
+        };
+        setMessages((prev) => [...prev, errorMessage]);
+      } finally {
+        setIsGenerating(false);
+      }
     },
-    []
+    [
+      generatedCode,
+      messages,
+      isGenerating,
+      addToHistory,
+      codeHistory,
+      historyIndex,
+    ]
   );
 
   // Handle spec value changes (for interactive controls)
   const handleSpecValueChange = useCallback(
-    (spec: CustomizationSpec, value: unknown) => {
-      // Update the spec with the new value
-      setPrimarySpec({
+    async (spec: CustomizationSpec, value: unknown) => {
+      // Update the spec with the new value immediately for UI feedback
+      const updatedSpec = {
         ...spec,
         currentValue: value,
-      });
+      };
+      setPrimarySpec(updatedSpec);
 
-      // In a full implementation, this would trigger a code regeneration
-      // based on the new value
-      console.log('Spec value changed:', spec.name, '->', value);
+      // Don't regenerate if already generating
+      if (isGenerating) return;
+
+      setIsGenerating(true);
+
+      try {
+        const response = await fetch('/api/generate/apply', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            currentCode: generatedCode,
+            spec: updatedSpec,
+            newValue: value,
+          }),
+        });
+
+        if (!response.ok) {
+          throw new Error('Failed to apply customization');
+        }
+
+        const data = await response.json();
+        const newCode = stripCodeFences(data.code);
+
+        // Update both codes
+        setGeneratedCode(newCode);
+        setStreamingCode(newCode);
+
+        // Save to history
+        addToHistory(
+          newCode,
+          `${spec.name}: ${JSON.stringify(value)}`,
+          updatedSpec
+        );
+
+        // Add a subtle message about the change
+        const message: Message = {
+          id: crypto.randomUUID(),
+          role: 'assistant',
+          content: `Updated **${spec.name}** to: ${JSON.stringify(value)}`,
+        };
+        setMessages((prev) => [...prev, message]);
+      } catch (error) {
+        console.error('Failed to apply customization:', error);
+
+        // Restore from last good version
+        if (codeHistory.length > 0 && historyIndex >= 0) {
+          const lastGood = codeHistory[historyIndex];
+          setGeneratedCode(lastGood.code);
+          setStreamingCode(lastGood.code);
+        }
+
+        const errorMessage: Message = {
+          id: crypto.randomUUID(),
+          role: 'assistant',
+          content:
+            'Failed to apply customization. Previous version has been restored.',
+        };
+        setMessages((prev) => [...prev, errorMessage]);
+      } finally {
+        setIsGenerating(false);
+      }
     },
-    []
+    [generatedCode, isGenerating, addToHistory, codeHistory, historyIndex]
   );
 
   return (
@@ -311,6 +544,11 @@ export default function Home() {
           isLoadingAlternatives={isLoadingAlternatives}
           onApplyAlternative={handleApplyAlternative}
           onSpecValueChange={handleSpecValueChange}
+          codeHistory={codeHistory}
+          historyIndex={historyIndex}
+          onUndo={handleUndo}
+          onRedo={handleRedo}
+          onRestoreVersion={restoreFromHistory}
         />
       </div>
     </div>
